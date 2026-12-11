@@ -131,6 +131,19 @@ ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width=
 SCALES = [0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75]
 
 
+COLUMN_CHOICES = [0, 1, 2, 3, 4]   # "columns" setting: 0 = automatic
+GRID_GAP = 16                      # gap between account columns (unscaled px)
+
+
+def columns_text(c):
+    return "Tự động" if c == 0 else f"{c} cột"
+
+
+def auto_columns(n):
+    """Automatic grid: 1 account -> 1 column, 2-4 -> 2, 5-9 -> 3, 10+ -> 4 (the top bar uses the same rule)."""
+    return 1 if n <= 1 else 2 if n <= 4 else 3 if n <= 9 else 4
+
+
 def scale_text(s):
     return f"{round(s * 100)}%" + (" (mặc định)" if abs(s - 1) < 0.001 else "")
 
@@ -167,6 +180,15 @@ EXT_FILES = {
   padding: 1px 6px; border-radius: 4px;
 }
 .cuw-term:hover { background-color: rgba(255,255,255,0.12); color: #ffffff; }
+.cuw-icon { padding: 0; border-radius: 4px; background-color: transparent; }
+.cuw-icon:hover { background-color: rgba(255,255,255,0.19); }
+.cuw-icon:active { background-color: rgba(255,255,255,0.28); }
+.cuw-pill-claude { color: #ffffff; background-color: #D97757; }
+.cuw-pill-claude:hover { background-color: #E08A6E; }
+.cuw-pill-codex { color: #ffffff; background-color: #10A37F; }
+.cuw-pill-codex:hover { background-color: #1DBF95; }
+.cuw-banner { background-color: rgba(74,143,231,0.20); }
+.cuw-banner:hover { background-color: rgba(74,143,231,0.34); }
 .cuw-panel { spacing: 4px; }
 .cuw-ring-text { font-size: 8.5px; font-weight: bold; color: #ffffff; }
 .cuw-name { font-size: 0.86em; margin-right: 6px; }
@@ -190,16 +212,48 @@ import Gio from 'gi://Gio';
 import GObject from 'gi://GObject';
 import St from 'gi://St';
 import Clutter from 'gi://Clutter';
+import Pango from 'gi://Pango';
 import Cairo from 'cairo';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+import * as Config from 'resource:///org/gnome/shell/misc/config.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const CFG = GLib.build_filenamev([GLib.get_user_config_dir(), 'claude-usage-widget']);
 const VERSION = '@VERSION@';   // filled in by the widget; written to ext-loaded so it knows what GNOME runs
 const BLUE = '#4A8FE7', YELLOW = '#F2B84B', RED = '#E5484D';
-const CARD_W = 320, RING = 22;
+const RING = 22;
+const SHELL_MAJOR = parseInt(Config.PACKAGE_VERSION, 10) || 0;
+
+// ----- the popup looks like the expanded widget, at the widget's display size (settings.json "scale");
+// accounts in a grid ("columns", same rule as the widget) -----
+const W_CARD = 330, W_PAD = 16, W_GAP = 16;   // widget: WIDTH, padding, gap between grid columns
+const C_TITLE = 'rgba(255,255,255,0.65)', C_DIM = 'rgba(255,255,255,0.5)', C_FAINT = 'rgba(255,255,255,0.4)';
+const C_TEXT = 'rgba(255,255,255,0.8)', C_TRACK = 'rgba(255,255,255,0.2)', C_SEP = 'rgba(255,255,255,0.125)';
+const C_ICON = 'rgba(255,255,255,0.7)';
+
+function readLayout() {
+    const s = readJson('settings.json') || {};
+    const scale = Math.max(0.5, Math.min(2.5, Number(s.scale) || 1));
+    const columns = [0, 1, 2, 3, 4].includes(s.columns) ? s.columns : 0;
+    return {scale, columns};
+}
+
+// "Tự động": 1 account -> 1 column, 2-4 -> 2, 5-9 -> 3, 10+ -> 4 (same as the widget)
+function autoColumns(n) {
+    return n <= 1 ? 1 : n <= 4 ? 2 : n <= 9 ? 3 : 4;
+}
+
+// actor width / height properties are physical px, CSS px are scaled by the shell: multiply sizes given
+// to actors by this
+function shellScale() {
+    try {
+        return St.ThemeContext.get_for_stage(global.stage).scale_factor || 1;
+    } catch (e) {
+        return 1;
+    }
+}
 
 function readText(name) {
     try {
@@ -329,12 +383,15 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         this._ext = ext;
         this._accounts = [];
         this._local = null;
+        this._S = 1;
+        this._sf = 1;
         this._box = new St.BoxLayout({style_class: 'panel-status-menu-box cuw-panel'});
         this.add_child(this._box);
         // the widget's own dark card, whatever the system theme (Ubuntu's popups are light)
         this.menu.box.add_style_class_name('cuw-menu');
-        // one rounded card only: the outer box pointer paints it, the inner box stays transparent
-        this.menu.box.set_style('background-color: transparent; border: none; box-shadow: none; color: #ffffff;');
+        // one rounded card only: the outer box pointer paints it, the inner box stays transparent;
+        // no theme padding either: the content carries the widget's own padding
+        this.menu.box.set_style('background-color: transparent; border: none; box-shadow: none; color: #ffffff; padding: 0;');
         // some themes (Yaru) paint the popup on the outer box pointer instead
         this.menu.actor.add_style_class_name('cuw-pointer');
         this.menu.actor.set_style('-arrow-border-radius: 14px; -arrow-background-color: rgba(38,38,36,0.97); ' +
@@ -364,90 +421,261 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         if (!this.menu.isOpen || this.menu.isEmpty()) this._buildMenu();
     }
 
-    _card(child) {
-        const item = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
-        if ('HIDDEN' in PopupMenu.Ornament) item.setOrnament(PopupMenu.Ornament.HIDDEN);
-        item.add_child(child);
-        this.menu.addMenuItem(item);
+    // widget px (at 100 %) -> popup px at the widget's display size
+    // CSS only (the shell scales CSS px itself)
+    _px(n) {
+        return Math.round(n * this._S * 100) / 100;
     }
 
-    _windowBox(w) {
+    // widget px (at 100 %) -> actor width / height (physical px)
+    _dim(n) {
+        return Math.round(n * this._S * this._sf);
+    }
+
+    // logical px (as from _px) -> actor width / height (physical px)
+    _phys(v) {
+        return Math.round(v * this._sf);
+    }
+
+    _text(text, size, color, opts = {}) {
+        const l = new St.Label({text, y_align: Clutter.ActorAlign.CENTER, x_expand: !!opts.expand});
+        if (opts.width) l.width = this._phys(opts.width);
+        if (opts.wrap) {
+            l.clutter_text.line_wrap = true;
+            l.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+        }
+        l.set_style(`font-size: ${this._px(size)}px; color: ${color};${opts.bold ? ' font-weight: bold;' : ''}${opts.style || ''}`);
+        return l;
+    }
+
+    // what = command for the widget ('' = show it): close the popup first, like the widget's own buttons
+    _run(what) {
+        this.menu.close();
+        this._ext.openWidget(what);
+    }
+
+    // small square icon button like the widget's header buttons: an explicit size (a symbol the
+    // font lacks must not shrink the click target), reacts to the primary button only.
+    // "icon:<name>": a symbolic theme icon (same size and baseline for every button); else text
+    _icon(glyph, size, onClick, color = C_ICON, tip = '') {
+        const s = this._px(20);
+        const b = new St.Button({
+            style_class: 'cuw-icon', reactive: true, can_focus: true, track_hover: true,
+            button_mask: St.ButtonMask.ONE, y_align: Clutter.ActorAlign.CENTER,
+        });
+        b.set_style(`width: ${s}px; height: ${s}px; min-width: ${s}px; min-height: ${s}px; ` +
+            `padding: 0; border-radius: ${this._px(4)}px;`);
+        let l;
+        if (glyph.startsWith('icon:')) {
+            l = new St.Icon({
+                icon_name: glyph.slice(5), icon_size: Math.round(this._S * (size + 3)),
+                x_align: Clutter.ActorAlign.CENTER, y_align: Clutter.ActorAlign.CENTER,
+                x_expand: true, y_expand: true,
+            });
+            l.set_style(`color: ${color};`);
+        } else {
+            l = new St.Label({
+                text: glyph, x_align: Clutter.ActorAlign.CENTER, y_align: Clutter.ActorAlign.CENTER,
+                x_expand: true, y_expand: true,
+            });
+            l.set_style(`font-size: ${this._px(size)}px; color: ${color};`);
+        }
+        b.set_child(l);
+        b._cuwTip = tip;
+        if (tip) b.accessible_name = tip;
+        b.connect('clicked', () => {
+            try {
+                onClick();
+            } catch (e) {
+                console.error(`Claude Usage: ${e}`);
+            }
+        });
+        return b;
+    }
+
+    _link(child, onClick, cls) {
+        const b = new St.Button({
+            child, style_class: cls, reactive: true, can_focus: true, track_hover: true,
+            button_mask: St.ButtonMask.ONE, x_align: Clutter.ActorAlign.START,
+        });
+        b.connect('clicked', () => onClick());
+        return b;
+    }
+
+    _pill(text, onClick, cls) {
+        const P = n => this._px(n);
+        const b = this._link(this._text(text, 12, '#ffffff', {bold: true}), onClick, cls);
+        b.set_style(`padding: ${P(6)}px ${P(12)}px; border-radius: ${P(6)}px; margin-top: ${P(8)}px;`);
+        return b;
+    }
+
+    _header(width, stj) {
+        const title0 = 'Plan usage limits';
+        const head = new St.BoxLayout({width: this._phys(width), style: `spacing: ${this._px(4)}px; margin-bottom: ${this._px(12)}px;`});
+        const title = this._text(title0, 12.5, C_TITLE, {expand: true});
+        head.add_child(title);
+        const ver = stj._version ? `Phiên bản ${stj._version}` : 'Phiên bản';
+        // ⬆ blue when a new version is known; otherwise it checks for one (widget command "update")
+        const buttons = [
+            this._icon('icon:go-up-symbolic', 12, () => this._run('update'), stj._update ? BLUE : C_ICON,
+                stj._update ? `Cập nhật lên ${stj._update}` : `${ver} · Kiểm tra cập nhật`),
+            this._icon('icon:emblem-system-symbolic', 12, () => this._run('settings'), C_ICON, 'Cài đặt tài khoản'),
+            this._icon('icon:view-refresh-symbolic', 12, () => {
+                this.menu.close();
+                this._ext.signalWidget('USR2');
+            }, C_ICON, 'Tải lại limit ngay'),
+            this._icon('icon:window-restore-symbolic', 12, () => this._run(''), C_ICON, 'Mở widget'),
+        ];
+        // the shell has no tooltips for menu content: the title shows the hovered button's hint
+        for (const b of buttons) {
+            b.connect('notify::hover', () => {
+                title.text = b.hover && b._cuwTip ? b._cuwTip : title0;
+            });
+            head.add_child(b);
+        }
+        return head;
+    }
+
+    _banner(version, width) {
+        const P = n => this._px(n);
+        const l = this._text(`⬆ Có bản mới ${version} — Cập nhật`, 11.5, '#ffffff', {bold: true});
+        const b = this._link(l, () => this._run('update'), 'cuw-banner');
+        b.set_style(`width: ${width}px; padding: ${P(5)}px ${P(10)}px; border-radius: ${P(7)}px; margin-bottom: ${P(10)}px;`);
+        return b;
+    }
+
+    _bar(w, CW) {
+        const P = n => this._px(n);
         const [pct, reset] = effective(w);
-        const col = new St.BoxLayout({vertical: true, style_class: 'cuw-win'});
-        const top = new St.BoxLayout({style_class: 'cuw-win-top'});
-        top.add_child(label(w.label || '', 'cuw-win-label', {x_expand: true}));
-        if (reset) top.add_child(label(reset, 'cuw-dim'));
-        top.add_child(label(`${Math.round(pct)}%`, 'cuw-pct'));
+        const col = new St.BoxLayout({vertical: true, width: this._phys(CW), style: `margin-bottom: ${P(12)}px;`});
+        const top = new St.BoxLayout({style: `spacing: ${P(8)}px;`});
+        top.add_child(this._text(w.label || '', 12.5, '#ffffff', {bold: true, expand: true}));
+        if (reset) top.add_child(this._text(reset, 11, C_DIM));
+        top.add_child(this._text(`${Math.round(pct)}%`, 12, C_TITLE));
         col.add_child(top);
-        const track = new St.Widget({style_class: 'cuw-track', width: CARD_W, height: 4});
-        const fillW = Math.round(CARD_W * Math.max(0, Math.min(100, pct)) / 100);
-        if (fillW >= 4) {
-            const fill = new St.Widget({style_class: 'cuw-fill', width: fillW, height: 4});
-            fill.set_style(`background-color: ${pctColor(pct)};`);
+        const h = Math.max(2, this._dim(4)), tw = this._phys(CW);
+        const track = new St.Widget({width: tw, height: h});
+        track.set_style(`background-color: ${C_TRACK}; border-radius: ${P(2)}px; margin-top: ${P(5)}px;`);
+        const fillW = Math.round(tw * Math.max(0, Math.min(100, pct)) / 100);
+        if (fillW >= h) {
+            const fill = new St.Widget({width: fillW, height: h});
+            fill.set_style(`background-color: ${pctColor(pct)}; border-radius: ${P(2)}px;`);
             track.add_child(fill);
         }
         col.add_child(track);
         return col;
     }
 
-    _accountBox(a) {
-        const box = new St.BoxLayout({vertical: true, style_class: 'cuw-acc', width: CARD_W});
-        const head = new St.BoxLayout({style_class: 'cuw-acc-head'});
-        const dot = label('●', 'cuw-dim');
-        dot.set_style(`color: ${a.isCodex ? '#10A37F' : '#D97757'}; font-size: 0.8em;`);
+    // status line, same wording and colours as the widget
+    _status(a) {
+        if (a.st.needLogin) return ['Chưa đăng nhập', YELLOW];
+        if (a.st.error) return [`Lỗi tải limit: ${a.st.error}`, RED];
+        if (!a.data) return ['Chưa có số liệu', C_FAINT];
+        const [t, age] = ageText(a.data.fetchedAt);
+        if (!t) return ['Chưa có số liệu', C_FAINT];
+        return [`Cập nhật ${t}`, age >= 900 ? YELLOW : C_FAINT];
+    }
+
+    _accountCard(a, CW) {
+        const P = n => this._px(n);
+        const box = new St.BoxLayout({vertical: true, width: this._phys(CW), y_align: Clutter.ActorAlign.START});
+
+        // ● name  sub …… email  >_
+        const head = new St.BoxLayout({width: this._phys(CW), style: `spacing: ${P(6)}px; margin-bottom: ${P(9)}px;`});
+        const dot = new St.Widget({width: this._dim(8), height: this._dim(8), y_align: Clutter.ActorAlign.CENTER});
+        dot.set_style(`background-color: ${a.isCodex ? '#10A37F' : '#D97757'}; border-radius: ${P(4)}px;`);
         head.add_child(dot);
-        head.add_child(label(a.name, 'cuw-acc-name'));
+        head.add_child(this._text(a.name, 12, '#ffffff', {bold: true, style: ` max-width: ${P(150)}px;`}));
         const sub = `${a.custom ? a.provider + ' ' : ''}${(a.data && a.data.plan) || ''}`.trim();
-        head.add_child(label(sub, 'cuw-dim', {x_expand: true}));
+        head.add_child(this._text(sub, 11, C_DIM, {expand: true}));
         const email = a.email || (a.st.needLogin ? 'chưa đăng nhập' : '');
-        if (email) head.add_child(label(email, 'cuw-dim'));
-        // ">_": terminal running claude / codex as this account (opened by the widget)
-        const term = new St.Button({label: '>_', style_class: 'cuw-term', y_align: Clutter.ActorAlign.CENTER});
-        term.connect('clicked', () => {
-            this.menu.close();
-            this._ext.openWidget(`term:${a.id}`);
-        });
-        head.add_child(term);
+        if (email) head.add_child(this._text(email, 10.5, C_DIM, {style: ` max-width: ${P(160)}px;`}));
+        head.add_child(this._icon('icon:utilities-terminal-symbolic', 11, () => this._run(`term:${a.id}`), C_ICON,
+            `Mở terminal ${a.isCodex ? 'Codex' : 'Claude Code'} bằng tài khoản này`));
         box.add_child(head);
-        for (const w of (a.data && a.data.windows) || []) box.add_child(this._windowBox(w));
-        let note, cls = 'cuw-dim';
-        if (a.st.needLogin) { note = 'Chưa đăng nhập: bấm "Mở widget" để đăng nhập'; cls = 'cuw-warn'; }
-        else if (a.st.error) { note = `Lỗi tải limit: ${a.st.error}`; cls = 'cuw-err'; }
-        else if (a.data) {
-            const [t, age] = ageText(a.data.fetchedAt);
-            note = t ? `Cập nhật ${t}` : 'Chưa có số liệu';
-            if (age >= 900) cls = 'cuw-warn';
-        } else note = 'Chưa có số liệu';
-        box.add_child(label(note, cls));
+
+        for (const w of (a.data && a.data.windows) || []) box.add_child(this._bar(w, CW));
+
+        const [note, color] = this._status(a);
+        box.add_child(this._text(note, 10, color, {wrap: !!a.st.error, width: CW}));
+        if (a.st.needLogin) {
+            const pill = this._pill(a.isCodex ? 'Đăng nhập ChatGPT' : 'Đăng nhập Claude',
+                () => this._run(`login:${a.id}`), a.isCodex ? 'cuw-pill-codex' : 'cuw-pill-claude');
+            pill.x_align = Clutter.ActorAlign.START;
+            box.add_child(pill);
+        }
         return box;
+    }
+
+    _sep(width, top, bottom) {
+        const sep = new St.Widget({width: this._phys(width), height: Math.max(1, Math.round(this._sf))});
+        sep.set_style(`background-color: ${C_SEP}; margin-top: ${this._px(top)}px; margin-bottom: ${this._px(bottom)}px;`);
+        return sep;
     }
 
     _buildMenu() {
         this.menu.removeAll();
-        this._card(label('Plan usage limits', 'cuw-title'));
-        if (!this._accounts.length)
-            this._card(label('Chưa theo dõi tài khoản nào. Bấm "Mở widget" để thêm.', 'cuw-dim'));
-        this._accounts.forEach((a, i) => {
-            if (i > 0) this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-            this._card(this._accountBox(a));
-        });
-        if (this._local) {
-            this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-            const b = new St.BoxLayout({vertical: true});
-            b.add_child(label('Token Claude Code trên máy này', 'cuw-dim'));
-            b.add_child(label(this._local, 'cuw-pct'));
-            this._card(b);
-        }
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        const lay = readLayout();
+        this._S = lay.scale;
+        this._sf = shellScale();
+        const P = n => this._px(n);
         const stj = readJson('status.json') || {};
-        // install a new version right from here: the widget checks / shows its update dialog
-        this.menu.addAction(stj._update ? `⬆  Cập nhật lên ${stj._update}` : '⬆  Kiểm tra cập nhật',
-            () => this._ext.openWidget('update'));
-        this.menu.addAction('⟳  Tải lại ngay', () => this._ext.signalWidget('USR2'));
-        this.menu.addAction('⚙  Cài đặt', () => this._ext.openWidget('settings'));
-        this.menu.addAction('▢  Mở widget', () => this._ext.openWidget());
-        if (stj._version)
-            this._card(label(`Phiên bản ${stj._version}`, 'cuw-dim'));
+        const n = this._accounts.length;
+        const CW = P(W_CARD - 2 * W_PAD), G = P(W_GAP), pad = P(W_PAD);
+
+        let availW = 1600, availH = 900;
+        try {
+            const wa = Main.layoutManager.getWorkAreaForMonitor(Main.layoutManager.primaryIndex);
+            availW = wa.width / this._sf;   // logical px, like CW / G / pad
+            availH = wa.height / this._sf;
+        } catch (e) {
+            console.error(`Claude Usage: ${e}`);
+        }
+        let cols = lay.columns || autoColumns(n);
+        const fit = Math.floor((availW * 0.95 - 2 * pad + G) / (CW + G));
+        cols = Math.max(1, Math.min(cols, Math.max(1, n), Math.max(1, fit)));
+        const inner = cols * CW + (cols - 1) * G;
+
+        const root = new St.BoxLayout({vertical: true, style: `padding: ${P(12)}px ${pad}px ${P(12)}px ${pad}px;`});
+        root.add_child(this._header(inner, stj));
+        if (stj._update) root.add_child(this._banner(stj._update, inner));
+        if (!n) {
+            root.add_child(this._text('Chưa theo dõi tài khoản nào.', 12, C_TITLE, {width: inner}));
+            const pill = this._pill('+ Thêm tài khoản', () => this._run('settings'), 'cuw-pill-claude');
+            pill.x_align = Clutter.ActorAlign.START;
+            root.add_child(pill);
+        } else {
+            const grid = new St.BoxLayout({vertical: true, width: this._phys(inner)});
+            for (let i = 0; i < n; i += cols) {
+                if (i > 0) grid.add_child(this._sep(inner, 8, 12));
+                const row = new St.BoxLayout({style: `spacing: ${G}px;`});
+                for (const a of this._accounts.slice(i, i + cols)) row.add_child(this._accountCard(a, CW));
+                grid.add_child(row);
+            }
+            // a grid taller than the screen scrolls; the header and the token line stay put
+            const scroll = new St.ScrollView({
+                hscrollbar_policy: St.PolicyType.NEVER, vscrollbar_policy: St.PolicyType.AUTOMATIC,
+                overlay_scrollbars: true,
+            });
+            scroll.set_style(`max-height: ${Math.max(P(200), Math.floor(availH * 0.88 - P(120)))}px;`);
+            // GNOME 45: St.ScrollView is still an St.Bin there, so set_child exists but is the wrong call
+            if (SHELL_MAJOR >= 46) scroll.set_child(grid);
+            else scroll.add_actor(grid);
+            root.add_child(scroll);
+        }
+
+        // Claude Code tokens on this machine: full width under the grid, as in the widget
+        if (this._local) {
+            root.add_child(this._sep(inner, 6, 8));
+            root.add_child(this._text('Token Claude Code trên máy này', 10, C_DIM, {width: inner}));
+            root.add_child(this._text(this._local, 11, C_TEXT, {width: inner, style: ` margin-top: ${P(2)}px;`}));
+        }
+
+        const item = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        if ('HIDDEN' in PopupMenu.Ornament) item.setOrnament(PopupMenu.Ornament.HIDDEN);
+        item.set_style('padding: 0; spacing: 0;');
+        item.add_child(root);
+        this.menu.addMenuItem(item);
     }
 });
 
@@ -1652,7 +1880,10 @@ class Widget(Gtk.Window):
         saved = read_json(SETTINGS_FILE, {}) or {}
         self.settings = {"x": saved.get("x"), "y": saved.get("y"),
                          "topmost": saved.get("topmost", True), "collapsed": saved.get("collapsed", False),
-                         "scale": saved.get("scale", 1.0)}
+                         "scale": saved.get("scale", 1.0),
+                         # grid of the expanded view (and the top-bar popup): 0 = automatic, else 1-4 columns
+                         "columns": saved.get("columns") if type(saved.get("columns")) is int
+                         and saved.get("columns") in COLUMN_CHOICES else 0}
         self.accounts = []
         if isinstance(saved.get("accounts"), list):
             for a in saved["accounts"]:
@@ -1677,6 +1908,8 @@ class Widget(Gtk.Window):
         self._applying = False
         self.settings_win = None
         self.settings_status = {}
+        self.settings_cols_combo = None
+        self.scroller = None   # Gtk.ScrolledWindow around the drawing, only while it is taller than the screen
 
         self.set_decorated(False)
         self.set_resizable(False)
@@ -1694,7 +1927,8 @@ class Widget(Gtk.Window):
         self.area.set_size_request(WIDTH, 200)
         self.add(self.area)
         self.area.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.POINTER_MOTION_MASK
-                             | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+                             | Gdk.EventMask.LEAVE_NOTIFY_MASK | Gdk.EventMask.SCROLL_MASK
+                             | Gdk.EventMask.SMOOTH_SCROLL_MASK)
         self.area.connect("draw", self.on_draw)
         self.area.connect("button-press-event", self.on_press)
         self.area.connect("motion-notify-event", self.on_motion)
@@ -1786,6 +2020,18 @@ class Widget(Gtk.Window):
         mi_size = Gtk.MenuItem(label="Kích thước hiển thị")
         mi_size.set_submenu(size_menu)
         self.menu.append(mi_size)
+        cols_menu = Gtk.Menu()
+        self.column_items = []
+        for c in COLUMN_CHOICES:
+            item = Gtk.CheckMenuItem(label=columns_text(c))
+            item.set_draw_as_radio(True)
+            item.set_active(c == self.settings["columns"])
+            item.connect("toggled", self.on_columns_item, c)
+            cols_menu.append(item)
+            self.column_items.append((item, c))
+        mi_cols = Gtk.MenuItem(label="Bố cục")
+        mi_cols.set_submenu(cols_menu)
+        self.menu.append(mi_cols)
         self.menu.append(self.mi_top)
         self.mi_auto = Gtk.CheckMenuItem(label="Tự chạy khi đăng nhập")
         self.mi_auto.set_active(AUTOSTART_ENTRY.exists())
@@ -2309,6 +2555,10 @@ class Widget(Gtk.Window):
             self.open_update_dialog()
         elif cmd.startswith("term:"):
             self.open_terminal_for(cmd[5:])
+        elif cmd.startswith("login:"):
+            acc = next((a for a in self.accounts if a.id == cmd[6:]), None)
+            if acc:
+                self.start_login(acc)
         else:
             self.show_all()
             self.present()
@@ -2488,6 +2738,19 @@ class Widget(Gtk.Window):
         size_row.pack_end(combo, False, False, 0)
         root.pack_start(size_row, False, False, 8)
 
+        cols_row = Gtk.Box(spacing=8)
+        lbl = Gtk.Label(xalign=0)
+        lbl.set_markup("<b>Bố cục</b> (số cột tài khoản khi mở rộng)")
+        cols_row.pack_start(lbl, True, True, 0)
+        cols = Gtk.ComboBoxText()
+        for c in COLUMN_CHOICES:
+            cols.append_text(columns_text(c))
+        cols.set_active(COLUMN_CHOICES.index(self.settings["columns"]))
+        cols.connect("changed", lambda c: c.get_active() >= 0 and self.set_columns(COLUMN_CHOICES[c.get_active()]))
+        self.settings_cols_combo = cols
+        cols_row.pack_end(cols, False, False, 0)
+        root.pack_start(cols_row, False, False, 0)
+
         bar = Gtk.CheckButton(label="Hiện usage trên thanh trên cùng của Ubuntu")
         bar.set_tooltip_text("Lần đầu bật cần đăng xuất rồi đăng nhập lại. Cần Ubuntu 24.04 trở lên.")
         bar.set_active(self.mi_bar.get_active())
@@ -2516,6 +2779,7 @@ class Widget(Gtk.Window):
     def _on_settings_closed(self, *_):
         self.settings_win = None
         self.settings_status = {}
+        self.settings_cols_combo = None
 
     def rebuild_settings(self):
         if self.settings_win is None:
@@ -2800,9 +3064,105 @@ class Widget(Gtk.Window):
         elif abs(value - self.scale) < 0.001:
             item.set_active(True)   # keep the current size ticked
 
+    # ----- grid of the expanded view -----
+    def set_columns(self, c):
+        if c not in COLUMN_CHOICES or c == self.settings["columns"]:
+            return
+        self.settings["columns"] = c   # saved to settings.json: the top-bar popup uses the same grid
+        for item, v in self.column_items:
+            item.handler_block_by_func(self.on_columns_item)
+            item.set_active(v == c)
+            item.handler_unblock_by_func(self.on_columns_item)
+        if self.settings_cols_combo is not None and self.settings_cols_combo.get_active() != COLUMN_CHOICES.index(c):
+            self.settings_cols_combo.set_active(COLUMN_CHOICES.index(c))
+        self.save_settings()
+        self.area.queue_draw()
+
+    def on_columns_item(self, item, value):
+        if item.get_active():
+            self.set_columns(value)
+        elif value == self.settings["columns"]:
+            item.set_active(True)   # keep the current choice ticked
+
+    def work_area(self):
+        """Usable area (below the top bar) of the monitor the widget is on."""
+        display = self.get_screen().get_display()
+        win = self.get_window()
+        mon = (display.get_monitor_at_window(win) if win else None) or display.get_primary_monitor() \
+            or display.get_monitor(0)
+        return mon.get_workarea()
+
+    def grid_columns(self):
+        """Account columns: the setting (0 = automatic), never more than the accounts, and never wider
+        than 95 % of the screen at the current display size."""
+        n = len(self.accounts)
+        if n <= 1:
+            return 1
+        cols = self.settings["columns"] or auto_columns(n)
+        try:
+            avail = self.work_area().width * 0.95 / self.scale
+            card = WIDTH - 32
+            fit = int((avail - 32 + GRID_GAP) // (card + GRID_GAP))
+        except Exception:
+            fit = cols
+        return max(1, min(cols, n, fit))
+
+    def _ensure_scroller(self, on):
+        """Put the drawing in a scrolled window while it is taller than the screen, and take it out again."""
+        if on == (self.scroller is not None):
+            return
+        if on:
+            self.remove(self.area)
+            sc = Gtk.ScrolledWindow()
+            sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            sc.set_shadow_type(Gtk.ShadowType.NONE)
+            sc.get_style_context().add_class("cuw-scroll")
+            sc.add(self.area)   # wrapped in a Gtk.Viewport
+            vp = self.area.get_parent()
+            if isinstance(vp, Gtk.Viewport):
+                vp.set_shadow_type(Gtk.ShadowType.NONE)
+            css = Gtk.CssProvider()
+            css.load_from_data(b"scrolledwindow.cuw-scroll, scrolledwindow.cuw-scroll viewport "
+                               b"{ background-color: transparent; background-image: none; border: none; }")
+            for wdg in (sc, vp):
+                if wdg is not None:
+                    wdg.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            self.add(sc)
+            self.scroller = sc
+            sc.show_all()
+        else:
+            sc, self.scroller = self.scroller, None
+            vp = self.area.get_parent()
+            vp.remove(self.area)
+            self.remove(sc)
+            sc.destroy()
+            self.add(self.area)
+            self.area.show()
+
     def apply_size(self, w, h):
+        try:
+            wa = self.work_area()
+        except Exception:
+            wa = None
+        cap = int(wa.height * 0.88) if wa else h
+        self._ensure_scroller(h > cap)
         self.area.set_size_request(w, h)
-        self.resize(w, h)
+        if self.scroller is not None:
+            vh = min(h, cap)
+            self.scroller.set_max_content_height(-1)   # GTK warns when min > max, even for a moment
+            self.scroller.set_min_content_height(vh)
+            self.scroller.set_max_content_height(vh)
+            self.scroller.set_min_content_width(w)
+            self.resize(w, vh)
+        else:
+            self.resize(w, h)
+        # a grid that got wider must not run off the right / bottom edge of the screen
+        if wa:
+            x, y = self.get_position()
+            nx = max(wa.x, min(x, wa.x + wa.width - w))
+            ny = max(wa.y, min(y, wa.y + wa.height - min(h, cap)))
+            if (nx, ny) != (x, y):
+                self.move(nx, ny)
         return False
 
     def card(self, cr, w, h):
@@ -2814,7 +3174,10 @@ class Widget(Gtk.Window):
         cr.stroke()
 
     def draw_expanded(self, cr):
-        W, pad = WIDTH, 16
+        pad = 16
+        cols = self.grid_columns()
+        cw = WIDTH - 2 * pad   # one account card, as wide as the single-column widget's content
+        W = 2 * pad + cols * cw + (cols - 1) * GRID_GAP
         y = 12
         bx_close = W - pad - 14
         bx_min = bx_close - 24
@@ -2835,13 +3198,17 @@ class Widget(Gtk.Window):
             self.pill(cr, "add:claude", "+ Claude", pad, y + 4, "#FFD97757", "#FFE08A6E")
             bx = pad + self.hits["add:claude"][2] + 8
             y += self.pill(cr, "add:codex", "+ ChatGPT", bx, y + 4, "#FF10A37F", "#FF1DBF95") + 4
-        for i, a in enumerate(self.accounts):
-            if i > 0:
+        # accounts in rows of `cols` cards, top-aligned; the separator line goes between rows only
+        for r in range(0, len(self.accounts), cols):
+            if r > 0:
                 cr.set_source_rgba(*C_SEP)
                 cr.rectangle(pad, y + 8, W - 2 * pad, 1)
                 cr.fill()
                 y += 21
-            y = self.draw_account(cr, a, y, W, pad, now)
+            bottom = y
+            for j, a in enumerate(self.accounts[r:r + cols]):
+                bottom = max(bottom, self.draw_account_at(cr, a, y, j * (cw + GRID_GAP), pad, now))
+            y = bottom
 
         y += 10
         cr.set_source_rgba(*C_SEP)
@@ -2854,6 +3221,24 @@ class Widget(Gtk.Window):
         self.text(cr, f"Hôm nay {fmt_tokens(today)} · 7 ngày {fmt_tokens(week)}", pad, y, 11, C_TEXT)
         y += 15 + 12
         return W, y
+
+    def draw_account_at(self, cr, a, y, off, pad, now):
+        """Draw one account card shifted `off` px to the right (a grid column): it is drawn as in the
+        single-column widget, and the click / tooltip areas it adds are moved by the same amount."""
+        keys = set(self.hits)
+        n_tips = len(self.tips)
+        cr.save()
+        cr.translate(off, 0)
+        try:
+            end = self.draw_account(cr, a, y, WIDTH, pad, now)
+        finally:
+            cr.restore()
+        if off:
+            for k in set(self.hits) - keys:
+                x0, y0, w0, h0 = self.hits[k]
+                self.hits[k] = (x0 + off, y0, w0, h0)
+            self.tips[n_tips:] = [((x0 + off, y0, w0, h0), t) for (x0, y0, w0, h0), t in self.tips[n_tips:]]
+        return end
 
     def draw_account(self, cr, a, y, W, pad, now):
         # header: ● name  sub ............ email
@@ -3070,25 +3455,27 @@ def main():
     w = Widget()
     lock.write(str(os.getpid()))
     lock.flush()
+    # a command for this start came on the command line: the "command" file the top bar wrote
+    # for it is stale now (a later SIGUSR1 would act on it again)
+    try:
+        (CFG_DIR / "command").unlink()
+    except OSError:
+        pass
     term = next((x[7:] for x in sys.argv[1:] if x.startswith("--term:")), None)
+    login = next((x[8:] for x in sys.argv[1:] if x.startswith("--login:")), None)
     if term:
         # started by the top bar only to open a terminal: stay hidden, keep the numbers updating
-        try:
-            (CFG_DIR / "command").unlink()
-        except OSError:
-            pass
         GLib.idle_add(w.open_terminal_for, term)
+    elif login:
+        # started by the top bar's login button: open the login terminal for that account
+        acc = next((a for a in w.accounts if a.id == login), None)
+        if acc is not None:
+            GLib.idle_add(lambda: w.start_login(acc) and False)
+        else:
+            w.show_all()
     elif "--update" in sys.argv[1:]:
-        try:
-            (CFG_DIR / "command").unlink()
-        except OSError:
-            pass
         GLib.idle_add(w.open_update_dialog)
     elif "--settings" in sys.argv[1:]:
-        try:
-            (CFG_DIR / "command").unlink()
-        except OSError:
-            pass
         GLib.idle_add(lambda: w.open_settings() and False)
         GLib.timeout_add(2500, w.check_top_bar)
     elif not background:

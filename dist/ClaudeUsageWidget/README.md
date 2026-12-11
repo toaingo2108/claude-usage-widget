@@ -13,6 +13,7 @@ Mỗi tài khoản hiện kèm **email** đang đăng nhập. Widget cũng hiệ
 - Nút **—** thu nhỏ còn một thanh, **mỗi tài khoản một vòng tròn** (Claude: *Weekly · all models*; ChatGPT: limit cao nhất; rê chuột xem chi tiết); **▢** mở rộng lại
 - Nút **✕** ẩn widget (Windows: vẫn chạy ở khay hệ thống; Ubuntu khi bật thanh trên cùng: chạy ngầm), tắt hẳn bằng **Thoát**; kéo để di chuyển (nhớ vị trí); **chuột phải** mở menu (kích thước hiển thị, luôn nổi trên cùng, tự chạy khi khởi động…)
 - **Kích thước hiển thị** 80%–175%: chọn trong **⚙ Cài đặt** hoặc **chuột phải → Kích thước hiển thị**
+- **Bố cục** (Ubuntu): nhiều tài khoản xếp thành lưới nằm ngang (Tự động: 1 tài khoản 1 cột, 2–4 → 2 cột, 5–9 → 3, từ 10 → 4; hoặc chọn 1–4 cột) trong **⚙ Cài đặt** hoặc **chuột phải → Bố cục**. Cao quá màn hình thì cuộn được.
 - Màu: xanh → vàng (≥ 75%) → đỏ (≥ 90%)
 
 ---
@@ -78,7 +79,7 @@ Tài khoản thêm: đặt biến `CLAUDE_CONFIG_DIR` / `CODEX_HOME` thành thư
 - **Chuột phải widget → Tự chạy khi đăng nhập** nếu muốn widget tự mở khi bật máy.
 - **Hiện usage trên thanh trên cùng** (Ubuntu 24.04+): chuột phải widget (hoặc ⚙ Cài đặt) → tick **Hiện usage trên thanh trên cùng** → bấm OK.
   - Widget tự khởi động lại thanh GNOME để nạp tiện ích (thanh nháy khoảng 1 giây, cửa sổ giữ nguyên). Phiên Wayland thì cần đăng xuất rồi đăng nhập lại 1 lần.
-  - Thanh trên cùng hiện vòng tròn % cho mỗi tài khoản (giống widget thu gọn). Bấm vào để xổ ra bảng chi tiết như widget phóng to, kèm *Tải lại ngay* và *Mở widget*.
+  - Thanh trên cùng hiện vòng tròn % cho mỗi tài khoản (giống widget thu gọn). Bấm vào để xổ ra bảng giống hệt widget phóng to (cùng kích thước hiển thị và bố cục lưới), với các nút nhỏ trên đầu: ⬆ cập nhật, ⚙ cài đặt, ⟳ tải lại, ▢ mở widget (rê chuột lên nút để xem chú thích).
   - Khi cập nhật widget bản mới, widget tự hỏi để áp dụng bản mới cho thanh trên cùng.
   - Khi bật, nút ✕ của widget chỉ ẩn widget; widget vẫn chạy ngầm để cập nhật số liệu. Muốn tắt hẳn: chuột phải → **Thoát** (tiện ích sẽ tự chạy ngầm lại sau khoảng 1 phút).
   - Tắt: bỏ tick mục đó (tiện ích biến khỏi thanh ngay).
