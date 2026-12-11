@@ -439,12 +439,15 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
             this._card(b);
         }
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-        const upd = (readJson('status.json') || {})._update;
-        if (upd)
-            this.menu.addAction(`⬆  Cập nhật lên ${upd}`, () => this._ext.openWidget('update'));
+        const stj = readJson('status.json') || {};
+        // install a new version right from here: the widget checks / shows its update dialog
+        this.menu.addAction(stj._update ? `⬆  Cập nhật lên ${stj._update}` : '⬆  Kiểm tra cập nhật',
+            () => this._ext.openWidget('update'));
         this.menu.addAction('⟳  Tải lại ngay', () => this._ext.signalWidget('USR2'));
         this.menu.addAction('⚙  Cài đặt', () => this._ext.openWidget('settings'));
         this.menu.addAction('▢  Mở widget', () => this._ext.openWidget());
+        if (stj._version)
+            this._card(label(`Phiên bản ${stj._version}`, 'cuw-dim'));
     }
 });
 
@@ -2172,7 +2175,11 @@ class Widget(Gtk.Window):
     def write_update_status(self):
         self.write_status()   # "_update" in status.json, for the top bar
     def dialog_parent(self):
-        return self.settings_win or self
+        # a hidden parent (widget closed to the top bar) would keep dialogs from showing up front
+        for w in (self.settings_win, self):
+            if w is not None and w.get_visible():
+                return w
+        return None
 
     # ----- data -----
     def refresh_local(self):
@@ -2240,6 +2247,7 @@ class Widget(Gtk.Window):
         today, week = self.local
         st["_local"] = f"Hôm nay {fmt_tokens(today)} · 7 ngày {fmt_tokens(week)}"
         st["_update"] = self.update_available() if hasattr(self, "update_snooze") else None
+        st["_version"] = APP_VERSION
         if read_json(CFG_DIR / "status.json") != st:
             write_json(CFG_DIR / "status.json", st)
 
