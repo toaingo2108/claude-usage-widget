@@ -1320,17 +1320,19 @@ Write-Host ''
             if (settingsWin != null) { settingsWin.Activate(); return; }
             var w = new Window
             {
-                Title = "Cài đặt tài khoản - " + AppName, Width = 470, SizeToContent = SizeToContent.Height, ResizeMode = ResizeMode.NoResize,
+                Title = "Cài đặt tài khoản - " + AppName, Width = 470, SizeToContent = SizeToContent.Height, ResizeMode = ResizeMode.CanResizeWithGrip, MinWidth = 420, MaxHeight = SystemParameters.WorkArea.Height - 16,
                 WindowStartupLocation = WindowStartupLocation.CenterScreen, Background = B("#FF262624"), Topmost = true
             };
-            var root = new StackPanel { Margin = new Thickness(18, 14, 18, 16) };
-            root.Children.Add(T("Tài khoản đang theo dõi", "#FFFFFFFF", 15, true));
+            var dock = new DockPanel { Margin = new Thickness(18, 14, 18, 16), LastChildFill = true };
+            var head = new StackPanel();
+            var root = new StackPanel();
+            head.Children.Add(T("Tài khoản đang theo dõi", "#FFFFFFFF", 15, true));
             var intro = T("Mỗi tài khoản lưu đăng nhập trong thư mục riêng. Widget tự làm mới phiên đăng nhập khi hết hạn.", "#80FFFFFF", 11);
             intro.TextWrapping = TextWrapping.Wrap; intro.Margin = new Thickness(0, 4, 0, 0);
-            root.Children.Add(intro);
+            head.Children.Add(intro);
 
             settingsList = new StackPanel { Margin = new Thickness(0, 4, 0, 0) };
-            root.Children.Add(settingsList);
+            var scroll = new ScrollViewer { Content = settingsList, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
 
             var btns = new WrapPanel { Margin = new Thickness(0, 14, 0, 0) };
             var addC = Btn("+ Thêm tài khoản Claude", "#FFD97757", "#FFE08A6E", delegate { AddAccount("claude"); });
@@ -1373,8 +1375,18 @@ Write-Host ''
             done.HorizontalAlignment = HorizontalAlignment.Right; done.Margin = new Thickness(0, 14, 0, 0);
             root.Children.Add(done);
 
-            w.Content = root;
-            w.Closed += delegate { settingsWin = null; settingsList = null; settingsColsCombo = null; settingsStatus.Clear(); };
+            // title on top, settings and buttons at the bottom, the list in between takes what is left
+            // and scrolls: so the window can be resized by dragging (its edges or the grip)
+            DockPanel.SetDock(head, Dock.Top); DockPanel.SetDock(root, Dock.Bottom);
+            dock.Children.Add(head); dock.Children.Add(root); dock.Children.Add(scroll);
+            w.Content = dock;
+            // growing with the list (SizeToContent) must not push the bottom off the screen
+            w.SizeChanged += delegate
+            {
+                var wa = SystemParameters.WorkArea;
+                if (w.Top + w.ActualHeight > wa.Bottom) w.Top = Math.Max(wa.Top, wa.Bottom - w.ActualHeight);
+            };            // smallest height: everything but the list, plus about two lines of it
+            w.ContentRendered += delegate { w.MinHeight = Math.Min(w.ActualHeight, (w.ActualHeight - dock.ActualHeight) + dock.Margin.Top + dock.Margin.Bottom + head.ActualHeight + root.ActualHeight + 90); };            w.Closed += delegate { settingsWin = null; settingsList = null; settingsColsCombo = null; settingsStatus.Clear(); };
             settingsWin = w;
             RebuildSettings();
             w.Show();
