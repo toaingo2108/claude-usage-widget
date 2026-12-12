@@ -876,6 +876,16 @@ def no_wheel_values(root):
     if root is not None:
         walk(root)
 
+def work_area_height():
+    """Usable height of the primary monitor (without the top bar / dock), in GTK pixels."""
+    try:
+        disp = Gdk.Display.get_default()
+        mon = disp.get_primary_monitor() or disp.get_monitor(0)
+        return mon.get_workarea().height
+    except Exception:
+        return 700
+
+
 def raise_new_windows(before):
     for w in Gtk.Window.list_toplevels():
         if (w.get_visible() and id(w) not in before
@@ -2829,6 +2839,13 @@ class Widget(Gtk.Window):
         w.set_resizable(True)
         w.set_keep_above(True)
         w.set_position(Gtk.WindowPosition.CENTER)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        # everything but the bottom buttons scrolls, so the window can be made shorter by dragging
+        body_scroll = Gtk.ScrolledWindow()
+        body_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        body_scroll.set_propagate_natural_height(True)
+        body_scroll.set_max_content_height(max(260, work_area_height() - 150))
+        body_scroll.set_min_content_height(160)
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         root.set_border_width(16)
         title = Gtk.Label(xalign=0)
@@ -2850,7 +2867,6 @@ class Widget(Gtk.Window):
         b = Gtk.Button(label="+ Thêm tài khoản ChatGPT")
         b.connect("clicked", lambda *_: self.add_account("codex"))
         btns.pack_start(b, False, False, 0)
-        root.pack_start(btns, False, False, 4)
 
         note = Gtk.Label(xalign=0)
         note.set_markup("<small>ChatGPT: widget hiện limit Codex (5 giờ và tuần) của gói ChatGPT Plus/Pro/Business. "
@@ -2899,13 +2915,18 @@ class Widget(Gtk.Window):
         bar.connect("toggled", on_bar)
         root.pack_start(bar, False, False, 0)
 
+        body_scroll.add(root)
+        outer.pack_start(body_scroll, True, True, 0)
+        outer.pack_start(Gtk.Separator(), False, False, 0)
+        foot = Gtk.Box(spacing=8)
+        foot.set_border_width(12)
+        foot.pack_start(btns, False, False, 4)
         done = Gtk.Button(label="Xong")
         done.connect("clicked", lambda *_: w.destroy())
-        row = Gtk.Box()
-        row.pack_end(done, False, False, 0)
-        root.pack_start(row, False, False, 4)
+        foot.pack_end(done, False, False, 4)
+        outer.pack_start(foot, False, False, 0)
 
-        w.add(root)
+        w.add(outer)
         w.connect("destroy", self._on_settings_closed)
         self.settings_win = w
         self.rebuild_settings()
