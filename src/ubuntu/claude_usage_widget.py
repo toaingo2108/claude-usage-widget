@@ -111,6 +111,10 @@ if APP_VERSION.startswith("@"):
     APP_VERSION, GITHUB_REPO = "0.0.0-dev", ""
 APP_TITLE = "Claude Usage Widget"
 UPDATE_ASSET = "ClaudeUsageWidget"                     # the Ubuntu file attached to each GitHub release
+# the copy that runs and gets updated sits in a fixed place, so the downloaded / unzipped file
+# can be moved or deleted afterwards
+INSTALL_PATH = str((HOME / "installed" / UPDATE_ASSET) if TEST_HOME else
+                   (Path.home() / ".local" / "share" / "claude-usage-widget" / UPDATE_ASSET))
 UPDATE_STATE_FILE = CFG_DIR / "update.json"     # {"snoozeVersion": "1.2.0", "snoozeUntil": unix}
 UPDATE_EVERY_SEC = 6 * 3600
 # CLAUDE_USAGE_WIDGET_UPDATE_FEED = local JSON file used instead of the GitHub API (testing only, with the fake home)
@@ -1988,10 +1992,14 @@ def download_update(info, progress):
         return "Bản phát hành thiếu mã kiểm tra, hãy tải thủ công.", False
     if not (url.startswith("https://") or (UPDATE_FEED and url.startswith("file:"))):
         return "Địa chỉ tải không hợp lệ.", False
-    folder = os.path.dirname(SELF_PATH)
+    folder = os.path.dirname(INSTALL_PATH)
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError:
+        pass
     if not os.access(folder, os.W_OK):
         return f"Không ghi được vào thư mục {folder}. Hãy tải bản mới thủ công.", True
-    tmp = SELF_PATH + ".new"
+    tmp = INSTALL_PATH + ".new"
     h, got, last = hashlib.sha256(), 0, -1
     try:
         req = urllib.request.Request(url, headers={"User-Agent": f"{UPDATE_ASSET}/{APP_VERSION}"})
@@ -2016,7 +2024,7 @@ def download_update(info, progress):
         if h.hexdigest() != info["sha256"]:
             raise ValueError("mã kiểm tra không khớp")
         os.chmod(tmp, 0o755)
-        os.replace(tmp, SELF_PATH)
+        os.replace(tmp, INSTALL_PATH)
     except PermissionError:
         try:
             os.unlink(tmp)
@@ -2419,7 +2427,7 @@ class Widget(Gtk.Window):
             APPS_ENTRY.parent.mkdir(parents=True, exist_ok=True)
             APPS_ENTRY.write_text(self.desktop_entry(), encoding="utf-8")
             self.info("Đã thêm \"Claude Usage Widget\" vào menu ứng dụng.\n"
-                      "Lưu ý: đừng di chuyển file ClaudeUsageWidget sang chỗ khác.")
+                      "Widget đã tự cài vào ~/.local/share/claude-usage-widget, file vừa tải về có thể xoá.")
         except Exception as e:
             self.info(f"Không thêm được: {e}")
 
@@ -2614,7 +2622,7 @@ class Widget(Gtk.Window):
         if self.update_dialog:
             self.update_status.set_text(f"Đã cài bản {version}, đang khởi động lại…")
         # the new program waits for this one to exit, then takes over (same window state)
-        args = [PYTHON, SELF_PATH, "--updated", f"--wait-pid={os.getpid()}"]
+        args = [PYTHON, INSTALL_PATH, "--updated", f"--wait-pid={os.getpid()}"]
         if not self.get_visible():
             args.append("--background")
         try:
@@ -3627,7 +3635,24 @@ def take_over(lock, my_version):
     return False
 
 
+def install_self():
+    """Started from somewhere else (a download / an unzipped folder): copy this file to INSTALL_PATH
+    and continue from there. Returns only if nothing needed doing or the copy failed."""
+    try:
+        if os.path.realpath(SELF_PATH) == os.path.realpath(INSTALL_PATH) or not os.path.isfile(SELF_PATH):
+            return
+        os.makedirs(os.path.dirname(INSTALL_PATH), exist_ok=True)
+        tmp = INSTALL_PATH + ".new"
+        shutil.copyfile(SELF_PATH, tmp)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, INSTALL_PATH)
+    except OSError:
+        return   # keep running from where it is
+    os.execv(PYTHON, [PYTHON, INSTALL_PATH] + sys.argv[1:])
+
+
 def main():
+    install_self()
     # --background: started hidden by the top-bar extension, only keeps the numbers up to date
     background = "--background" in sys.argv[1:]
     CFG_DIR.mkdir(parents=True, exist_ok=True)
