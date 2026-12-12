@@ -886,6 +886,55 @@ def work_area_height():
         return 700
 
 
+def smooth_wheel(sw, step=56):
+    """GTK 3 moves a scrolled area by one big jump per mouse-wheel notch. Glide there instead
+    (about 0.14 s, ease-out); quick notches add up. Touchpads already scroll smoothly: left to GTK."""
+    st = {"target": None, "start": 0.0, "t0": 0, "tick": 0}
+
+    def tick(_w, _clock):
+        adj = sw.get_vadjustment()
+        t = min(1.0, (GLib.get_monotonic_time() - st["t0"]) / 140000)
+        e = 1 - (1 - t) ** 3
+        adj.set_value(st["start"] + (st["target"] - st["start"]) * e)
+        if t >= 1:
+            st["target"], st["tick"] = None, 0
+            return False
+        return True
+
+    def on_scroll(_w, ev):
+        dev = ev.get_source_device()
+        if dev is not None and dev.get_source() == Gdk.InputSource.TOUCHPAD:
+            return False
+        if ev.direction == Gdk.ScrollDirection.UP:
+            d = -step
+        elif ev.direction == Gdk.ScrollDirection.DOWN:
+            d = step
+        elif ev.direction == Gdk.ScrollDirection.SMOOTH:
+            ok, _dx, dy = ev.get_scroll_deltas()
+            if not ok or dy == 0:
+                return False
+            d = dy * step
+        else:
+            return False
+        # X11 can report one notch twice (a smooth and an emulated step, same timestamp)
+        if ev.time and ev.time == st.get("time"):
+            return True
+        st["time"] = ev.time
+        adj = sw.get_vadjustment()
+        hi = adj.get_upper() - adj.get_page_size()
+        if hi <= adj.get_lower():
+            return False   # nothing to scroll
+        base = st["target"] if st["target"] is not None else adj.get_value()
+        st["target"] = max(adj.get_lower(), min(hi, base + d))
+        st["start"], st["t0"] = adj.get_value(), GLib.get_monotonic_time()
+        if not st["tick"]:
+            st["tick"] = sw.add_tick_callback(tick)
+        return True
+
+    sw.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
+    sw.connect("scroll-event", on_scroll)
+    return sw
+
 def raise_new_windows(before):
     for w in Gtk.Window.list_toplevels():
         if (w.get_visible() and id(w) not in before
@@ -2489,6 +2538,7 @@ class Widget(Gtk.Window):
             tv = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
             tv.get_buffer().set_text(info["notes"][:6000])
             sc = Gtk.ScrolledWindow()
+            smooth_wheel(sc)
             sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
             sc.set_shadow_type(Gtk.ShadowType.IN)
             sc.set_min_content_height(60)
@@ -2842,6 +2892,7 @@ class Widget(Gtk.Window):
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         # everything but the bottom buttons scrolls, so the window can be made shorter by dragging
         body_scroll = Gtk.ScrolledWindow()
+        smooth_wheel(body_scroll)
         body_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         body_scroll.set_propagate_natural_height(True)
         body_scroll.set_max_content_height(max(260, work_area_height() - 150))
@@ -3271,6 +3322,7 @@ class Widget(Gtk.Window):
         if on:
             self.remove(self.area)
             sc = Gtk.ScrolledWindow()
+            smooth_wheel(sc)
             sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
             sc.set_shadow_type(Gtk.ShadowType.NONE)
             sc.get_style_context().add_class("cuw-scroll")
