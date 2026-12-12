@@ -2808,7 +2808,7 @@ class Widget(Gtk.Window):
             return
         w = Gtk.Window(title="Cài đặt tài khoản - Claude Usage Widget")
         w.set_default_size(480, -1)
-        w.set_resizable(False)
+        w.set_resizable(True)
         w.set_keep_above(True)
         w.set_position(Gtk.WindowPosition.CENTER)
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
