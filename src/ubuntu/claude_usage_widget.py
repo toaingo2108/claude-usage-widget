@@ -858,6 +858,24 @@ def raise_window(w):
     return False
 
 
+def no_wheel_values(root):
+    """GTK changes a number box / drop-down when the mouse wheel passes over it. In the settings
+    window the wheel must scroll the window instead: skip the control's own handler and let the
+    event go on to the scrolled window around it."""
+    def stop(w, _ev):
+        w.stop_emission_by_name("scroll-event")
+        return False
+
+    def walk(w):
+        if isinstance(w, (Gtk.SpinButton, Gtk.ComboBox)) and not getattr(w, "_no_wheel", False):
+            w._no_wheel = True
+            w.connect("scroll-event", stop)
+        if isinstance(w, Gtk.Container):
+            for c in w.get_children():
+                walk(c)
+    if root is not None:
+        walk(root)
+
 def raise_new_windows(before):
     for w in Gtk.Window.list_toplevels():
         if (w.get_visible() and id(w) not in before
@@ -2909,6 +2927,7 @@ class Widget(Gtk.Window):
         for a in self.accounts:
             self.settings_list.pack_start(self.account_row(a), False, False, 0)
         self.settings_list.show_all()
+        no_wheel_values(self.settings_win)
 
     def account_row(self, a):
         frame = Gtk.Frame()
