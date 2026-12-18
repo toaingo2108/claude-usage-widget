@@ -135,6 +135,7 @@ ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width=
 SCALES = [0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75]
 
 
+WEEKLY_ALL = "Weekly · all models"
 COLUMN_CHOICES = [0, 1, 2, 3, 4]   # "columns" setting: 0 = automatic
 GRID_GAP = 16                      # gap between account columns (unscaled px)
 
@@ -309,6 +310,7 @@ function ageText(iso) {
 
 function loadAccounts() {
     const s = readJson('settings.json') || {};
+    ringLimit = typeof s.ring_limit === 'string' ? s.ring_limit : '';
     const status = readJson('status.json') || {};
     const list = Array.isArray(s.accounts) ? s.accounts : [];
     const accounts = list.filter(a => a && a.Id).map(a => {
@@ -323,17 +325,23 @@ function loadAccounts() {
     return [accounts, status._local || null];
 }
 
-// Claude: "Weekly · all models"; ChatGPT: its highest limit. null = no data.
+// limit chosen in the widget's settings for Claude accounts ('' = Weekly · all models, 'max' = highest)
+let ringLimit = '';
+
+// Claude: the chosen limit (missing on this account: Weekly · all models, else the highest);
+// ChatGPT: its highest limit. null = no data.
 function panelValue(acc) {
     const wins = (acc.data && acc.data.windows) || [];
     if (!wins.length) return null;
-    let v = 0, found = false;
+    const want = acc.isCodex ? 'max' : (ringLimit || 'Weekly · all models');
+    let max = 0, chosen = null, all = null;
     for (const w of wins) {
         const [p] = effective(w);
-        if (!acc.isCodex && w.label === 'Weekly · all models') { v = p; found = true; }
-        else if (!found) v = Math.max(v, p);
+        max = Math.max(max, p);
+        if (w.label === want) chosen = p;
+        if (w.label === 'Weekly · all models') all = p;
     }
-    return v;
+    return chosen !== null ? chosen : (all !== null && want !== 'max' ? all : max);
 }
 
 function shortName(a) {
@@ -2076,7 +2084,10 @@ class Widget(Gtk.Window):
                          "scale": saved.get("scale", 1.0),
                          # grid of the expanded view (and the top-bar popup): 0 = automatic, else 1-4 columns
                          "columns": saved.get("columns") if type(saved.get("columns")) is int
-                         and saved.get("columns") in COLUMN_CHOICES else 0}
+                         and saved.get("columns") in COLUMN_CHOICES else 0,
+                         # limit shown by the collapsed rings (and the top bar) for Claude accounts:
+                         # "" = Weekly · all models, "max" = the highest, else a limit name
+                         "ring_limit": saved.get("ring_limit") if isinstance(saved.get("ring_limit"), str) else ""}
         self.accounts = []
         if isinstance(saved.get("accounts"), list):
             for a in saved["accounts"]:
@@ -2973,6 +2984,22 @@ class Widget(Gtk.Window):
         cols_row.pack_end(cols, False, False, 0)
         root.pack_start(cols_row, False, False, 0)
 
+        ring_row = Gtk.Box(spacing=8)
+        lbl = Gtk.Label(xalign=0)
+        lbl.set_markup("<b>Limit hiển thị khi thu gọn</b> (tài khoản Claude)")
+        ring_row.pack_start(lbl, True, True, 0)
+        ring = Gtk.ComboBoxText()
+        ring.set_tooltip_text("Vòng tròn của mỗi tài khoản Claude khi widget thu gọn (và trên thanh trên cùng) "
+                              "sẽ hiện limit này. Tài khoản ChatGPT luôn hiện limit cao nhất.")
+        choices = self.ring_choices()
+        for _k, text in choices:
+            ring.append_text(text)
+        cur = self.settings.get("ring_limit") or ""
+        ring.set_active(next((i for i, (k, _t) in enumerate(choices) if k == cur), 0))
+        ring.connect("changed", lambda c: c.get_active() >= 0 and self.set_ring_limit(choices[c.get_active()][0]))
+        ring_row.pack_end(ring, False, False, 0)
+        root.pack_start(ring_row, False, False, 0)
+
         bar = Gtk.CheckButton(label="Hiện usage trên thanh trên cùng của Ubuntu")
         bar.set_tooltip_text("Lần đầu bật cần đăng xuất rồi đăng nhập lại. Cần Ubuntu 24.04 trở lên.")
         bar.set_active(self.mi_bar.get_active())
@@ -3552,6 +3579,45 @@ class Widget(Gtk.Window):
         s = a.name or (a.email.split("@")[0] if a.email else "") or a.provider_name
         return s if len(s) <= 12 else s[:11] + "…"
 
+    def ring_value(self, a, now):
+        """Claude: the limit chosen in the settings (missing on this account: Weekly · all models, else
+        the highest). ChatGPT: always its highest limit."""
+        want = "max" if a.is_codex else (self.settings.get("ring_limit") or WEEKLY_ALL)
+        top, chosen, all_ = 0.0, None, None
+        for win in (a.data or {}).get("windows") or []:
+            p, _ = effective(win, now)
+            top = max(top, p)
+            if win.get("label") == want:
+                chosen = p
+            if win.get("label") == WEEKLY_ALL:
+                all_ = p
+        if chosen is not None:
+            return chosen
+        return all_ if all_ is not None and want != "max" else top
+
+    def ring_choices(self):
+        """(value, text) pairs for the settings: fixed ones plus every limit name seen on a Claude account."""
+        r = [("", "Weekly · all models (mặc định)"), ("Current session", "Current session")]
+        for a in self.accounts:
+            if a.is_codex:
+                continue
+            for win in (a.data or {}).get("windows") or []:
+                lab = win.get("label")
+                if lab and lab != WEEKLY_ALL and all(lab != k for k, _ in r):
+                    r.append((lab, lab))
+        cur = self.settings.get("ring_limit") or ""
+        if cur not in ("", "max") and all(cur != k for k, _ in r):
+            r.append((cur, cur))
+        r.append(("max", "Cao nhất trong các limit"))
+        return r
+
+    def set_ring_limit(self, v):
+        if v == self.settings.get("ring_limit"):
+            return
+        self.settings["ring_limit"] = v   # saved to settings.json: the top bar uses it too
+        self.save_settings()
+        self.area.queue_draw()
+
     def draw_collapsed(self, cr):
         H = 36
         title = "Usage"
@@ -3561,14 +3627,9 @@ class Widget(Gtk.Window):
         for a in self.accounts:
             wins = (a.data or {}).get("windows") or []
             tip = a.display + (f" · {a.email}" if a.email else "")
-            value, all_found = 0.0, False
+            value = self.ring_value(a, now)
             for win in wins:
                 p, _ = effective(win, now)
-                # Claude: the ring shows "Weekly · all models"; ChatGPT: the highest of its limits
-                if not a.is_codex and win.get("label") == "Weekly · all models":
-                    value, all_found = p, True
-                elif not all_found:
-                    value = max(value, p)
                 tip += f"\n{win.get('label', '')}: {p:.0f}%"
             if not wins:
                 tip += "\nChưa có số liệu"

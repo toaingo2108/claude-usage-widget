@@ -628,6 +628,7 @@ namespace ClaudeUsageWidget
         double setScale = 1.0;
         static readonly double[] Scales = { 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75 };
         MenuItem miSize;
+        string setRingLimit = "";   // limit shown by the collapsed rings for Claude accounts; "" = Weekly · all models
         int setColumns = 0;   // 0 = automatic (by number of accounts), else 1..4
         static readonly string[] LayoutNames = { "Tự động", "1 cột", "2 cột", "3 cột", "4 cột" };
         MenuItem miLayout;
@@ -779,6 +780,7 @@ namespace ClaudeUsageWidget
                 if (Get(d, "Topmost") is bool) setTopmost = (bool)Get(d, "Topmost");
                 if (Get(d, "Collapsed") is bool) setCollapsed = (bool)Get(d, "Collapsed");
                 if (Get(d, "Scale") != null) setScale = Math.Max(0.5, Math.Min(2.5, ToDouble(Get(d, "Scale"))));
+                if (Get(d, "RingLimit") is string) setRingLimit = (string)Get(d, "RingLimit");
                 if (Get(d, "Columns") != null) setColumns = Math.Max(0, Math.Min(4, (int)ToDouble(Get(d, "Columns"))));
             }
             var list = Get(d, "Accounts") as ArrayList;
@@ -812,7 +814,7 @@ namespace ClaudeUsageWidget
             {
                 Directory.CreateDirectory(Paths.DataDir);
                 var accs = accounts.Select(a => (object)new Dict { { "Id", a.Id }, { "Provider", a.Provider }, { "Name", a.Name }, { "Dir", a.Dir } }).ToList();
-                var d = new Dict { { "Left", setLeft }, { "Top", setTop }, { "Topmost", setTopmost }, { "Collapsed", setCollapsed }, { "Scale", setScale }, { "Columns", setColumns }, { "Accounts", accs } };
+                var d = new Dict { { "Left", setLeft }, { "Top", setTop }, { "Topmost", setTopmost }, { "Collapsed", setCollapsed }, { "Scale", setScale }, { "Columns", setColumns }, { "RingLimit", setRingLimit }, { "Accounts", accs } };
                 File.WriteAllText(SettingsFile, js.Serialize(d), new UTF8Encoding(false));
             }
             catch { }
@@ -1381,6 +1383,24 @@ Write-Host ''
             colRow.Children.Add(colLbl);
             root.Children.Add(colRow);
 
+            var ringRow = new DockPanel { Margin = new Thickness(0, 10, 0, 0) };
+            var ringLbl = T("Limit hiển thị khi thu gọn", "#FFFFFFFF", 12.5, true);
+            ringLbl.VerticalAlignment = VerticalAlignment.Center;
+            var ringChoices = RingChoices();
+            var ring = new ComboBox { Width = 190, FontSize = 12, ToolTip = "Vòng tròn của mỗi tài khoản Claude khi widget thu gọn sẽ hiện limit này. Tài khoản ChatGPT luôn hiện limit cao nhất." };
+            foreach (var kv in ringChoices) ring.Items.Add(kv.Value);
+            ring.SelectedIndex = Math.Max(0, ringChoices.FindIndex(kv => kv.Key == setRingLimit));
+            ring.SelectionChanged += delegate
+            {
+                if (ring.SelectedIndex < 0) return;
+                setRingLimit = ringChoices[ring.SelectedIndex].Key;
+                SaveSettings(); UpdateUI();
+            };
+            DockPanel.SetDock(ring, Dock.Right);
+            ringRow.Children.Add(ring);
+            ringRow.Children.Add(ringLbl);
+            root.Children.Add(ringRow);
+
             var done = Btn("Xong", "#30FFFFFF", "#45FFFFFF", delegate { w.Close(); });
             done.HorizontalAlignment = HorizontalAlignment.Right; done.Margin = new Thickness(0, 14, 0, 0);
             root.Children.Add(done);
@@ -1584,6 +1604,41 @@ Write-Host ''
         }
 
         // Percent and reset text of a window, accounting for resets that already happened.
+        const string WeeklyAll = "Weekly · all models", RingMax = "max";
+
+        // Claude: the limit picked in the settings; if this account has no such limit, Weekly · all models,
+        // else the highest. ChatGPT: always its highest limit.
+        double RingValue(Account a, DateTime now)
+        {
+            string want = a.IsCodex ? RingMax : (string.IsNullOrEmpty(setRingLimit) ? WeeklyAll : setRingLimit);
+            double max = 0, chosen = -1, all = -1;
+            foreach (var w in a.Data.Windows)
+            {
+                string rt;
+                double p = EffectivePct(w, now, out rt);
+                max = Math.Max(max, p);
+                if (w.Label == want) chosen = p;
+                if (w.Label == WeeklyAll) all = p;
+            }
+            return chosen >= 0 ? chosen : all >= 0 && want != RingMax ? all : max;
+        }
+
+        // choices for the collapsed rings: fixed ones plus every limit name seen on a Claude account
+        List<KeyValuePair<string, string>> RingChoices()
+        {
+            var r = new List<KeyValuePair<string, string>> {
+                new KeyValuePair<string, string>("", "Weekly · all models (mặc định)"),
+                new KeyValuePair<string, string>("Current session", "Current session") };
+            foreach (var a in accounts)
+                if (!a.IsCodex && a.Data != null)
+                    foreach (var w in a.Data.Windows)
+                        if (w.Label != WeeklyAll && !r.Any(x => x.Key == w.Label)) r.Add(new KeyValuePair<string, string>(w.Label, w.Label));
+            if (setRingLimit != "" && setRingLimit != RingMax && !r.Any(x => x.Key == setRingLimit))
+                r.Add(new KeyValuePair<string, string>(setRingLimit, setRingLimit));
+            r.Add(new KeyValuePair<string, string>(RingMax, "Cao nhất trong các limit"));
+            return r;
+        }
+
         static double EffectivePct(LimitWin w, DateTime now, out string resetText)
         {
             resetText = "";
@@ -1797,15 +1852,8 @@ Write-Host ''
             foreach (var a in accounts)
             {
                 bool has = a.Data != null && a.Data.Windows.Count > 0;
-                double v = 0; bool allFound = false;
-                if (has)
-                    foreach (var w in a.Data.Windows)
-                    {
-                        string rt;
-                        double p = EffectivePct(w, now, out rt);
-                        if (!a.IsCodex && w.Label == "Weekly · all models") { v = p; allFound = true; }
-                        else if (!allFound) v = Math.Max(v, p);
-                    }
+                double v = has ? RingValue(a, now) : 0;
+
                 if (has && !any) { value = v; any = true; }
                 tip.Append("\n" + ShortName(a) + ": " + (has ? v.ToString("0", Inv) + "%" : "–"));
             }
@@ -1879,17 +1927,16 @@ Write-Host ''
                     bool has = a.Data != null && a.Data.Windows.Count > 0;
                     double max = 0;
                     var tip = new StringBuilder(a.Display + (a.Email != null ? " · " + a.Email : ""));
-                    // Claude: the ring shows "Weekly · all models"; ChatGPT: the highest of its limits
-                    bool allFound = false;
+                    // Claude: the ring shows the limit chosen in the settings (default Weekly · all models); ChatGPT: its highest
                     if (has)
+                    {
+                        max = RingValue(a, now);
                         foreach (var w in a.Data.Windows)
                         {
                             string rt;
-                            double p = EffectivePct(w, now, out rt);
-                            if (!a.IsCodex && w.Label == "Weekly · all models") { max = p; allFound = true; }
-                            else if (!allFound) max = Math.Max(max, p);
-                            tip.Append("\n" + w.Label + ": " + p.ToString("0", Inv) + "%");
+                            tip.Append("\n" + w.Label + ": " + EffectivePct(w, now, out rt).ToString("0", Inv) + "%");
                         }
+                    }
                     else tip.Append("\nChưa có số liệu");
                     rings.Children.Add(Ring(max, has, ShortName(a), a.IsCodex ? "#FF6FD3B4" : "#FFEBA58E", tip.ToString()));
                 }
