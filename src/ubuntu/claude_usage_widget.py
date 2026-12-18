@@ -2838,6 +2838,18 @@ class Widget(Gtk.Window):
         self.area.queue_draw()
         self.rebuild_settings()
 
+    def move_account(self, acc, delta):
+        if acc not in self.accounts:
+            return
+        i = self.accounts.index(acc)
+        j = i + delta
+        if not 0 <= j < len(self.accounts):
+            return
+        self.accounts.insert(j, self.accounts.pop(i))
+        self.save_settings()
+        self.area.queue_draw()
+        self.rebuild_settings()
+
     def delete_account(self, acc):
         who = acc.display + (f" ({acc.email})" if acc.email else "")
         if is_widget_account_dir(acc.dir):
@@ -3030,6 +3042,15 @@ class Widget(Gtk.Window):
         b_lg = Gtk.Button(label="Đăng nhập lại" if has_login(a) else "Đăng nhập")
         b_lg.connect("clicked", lambda *_: self.start_login(a))
         top.pack_end(b_lg, False, False, 0)
+        # change the order (widget and top bar follow it)
+        idx = self.accounts.index(a) if a in self.accounts else 0
+        for label, delta, tip, off in (("▼", 1, "Chuyển xuống dưới", idx >= len(self.accounts) - 1),
+                                       ("▲", -1, "Chuyển lên trên", idx <= 0)):
+            b_mv = Gtk.Button(label=label)
+            b_mv.set_tooltip_text(tip)
+            b_mv.set_sensitive(not off)
+            b_mv.connect("clicked", lambda _b, d=delta: self.move_account(a, d))
+            top.pack_end(b_mv, False, False, 0)
         box.pack_start(top, False, False, 0)
 
         status = Gtk.Label(xalign=0)

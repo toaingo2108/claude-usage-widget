@@ -1298,6 +1298,16 @@ Write-Host ''
             RebuildSettings();
         }
 
+        void MoveAccount(Account a, int delta)
+        {
+            int i = accounts.IndexOf(a), j = i + delta;
+            if (i < 0 || j < 0 || j >= accounts.Count) return;
+            accounts.RemoveAt(i);
+            accounts.Insert(j, a);
+            SaveSettings();
+            UpdateUI();
+            RebuildSettings();
+        }
         string StatusText(Account a)
         {
             if (a.NeedLogin) return a.LoginLaunched ? "Đang chờ đăng nhập trong cửa sổ PowerShell…" : "Chưa đăng nhập" + (a.Error != null ? " (" + a.Error + ")" : "");
@@ -1430,6 +1440,16 @@ Write-Host ''
             DockPanel.SetDock(rm, Dock.Right); top.Children.Add(rm);
             var lg = SmallBtn(Api.HasLogin(a) ? "Đăng nhập lại" : "Đăng nhập", delegate { StartLogin(a); });
             DockPanel.SetDock(lg, Dock.Right); top.Children.Add(lg);
+            // change the order (widget, tray and this list follow it)
+            int idx = accounts.IndexOf(a);
+            var down = SmallBtn("▼", delegate { MoveAccount(a, 1); });
+            down.ToolTip = "Chuyển xuống dưới"; down.Padding = new Thickness(7, 3, 7, 4);
+            if (idx >= accounts.Count - 1) { down.IsEnabled = false; down.Opacity = 0.3; }
+            DockPanel.SetDock(down, Dock.Right); top.Children.Add(down);
+            var up = SmallBtn("▲", delegate { MoveAccount(a, -1); });
+            up.ToolTip = "Chuyển lên trên"; up.Padding = new Thickness(7, 3, 7, 4);
+            if (idx <= 0) { up.IsEnabled = false; up.Opacity = 0.3; }
+            DockPanel.SetDock(up, Dock.Right); top.Children.Add(up);
             var title = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             title.Children.Add(Dot(a.Color));
             title.Children.Add(T(a.ProviderName, "#FFFFFFFF", 13, true));
