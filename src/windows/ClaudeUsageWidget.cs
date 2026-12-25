@@ -37,7 +37,8 @@ using Dict = System.Collections.Generic.Dictionary<string, object>;
 namespace ClaudeUsageWidget
 {
     class LimitWin { public string Label; public double Pct; public string ResetsAt; }
-    class Official { public string Plan; public string Email; public string FetchedAt; public List<LimitWin> Windows = new List<LimitWin>(); }
+    class Official { public string Plan; public string Email; public string FetchedAt; public List<LimitWin> Windows = new List<LimitWin>();
+        public int Resets; public List<string> ResetEnds = new List<string>(); }   // ChatGPT limit resets still unused
     class Rec { public string Id; public DateTime Time; public long Total; }
     class FileCache { public long Stamp; public List<Rec> Recs; }
 
@@ -496,16 +497,66 @@ namespace ClaudeUsageWidget
             var idp = JwtPayload(idToken);
             res.Email = Get(idp, "email") as string;
             if (res.Email == null) res.Email = Get(Get(JwtPayload(access), "https://api.openai.com/profile") as Dict, "email") as string;
+            res.Resets = (int)ToDouble(Get(Get(j, "rate_limit_reset_credits") as Dict, "available_count"));
+            if (res.Resets > 0) res.ResetEnds = CodexResetEnds(path, res.Resets, access, accountId, idToken);
             return res;
         }
 
         static int CodexUsage(string access, string accountId, string idToken, out string body)
         {
+            return CodexGet("usage", access, accountId, idToken, out body);
+        }
+
+        class ResetCache { public DateTime At; public int Count; public List<string> Ends; }
+        static readonly Dictionary<string, ResetCache> CodexResets = new Dictionary<string, ResetCache>();
+
+        // Expiry of each unused limit reset (read only, never spends one). Asked at most every 30 minutes
+        // while the count stays the same; if ChatGPT refuses, the last answer is kept, else only the count shows.
+        static List<string> CodexResetEnds(string path, int count, string access, string accountId, string idToken)
+        {
+            ResetCache c;
+            lock (CodexResets) CodexResets.TryGetValue(path, out c);
+            if (c != null && c.Count == count && (DateTime.UtcNow - c.At).TotalMinutes < 30) return c.Ends;
+            var ends = c != null && c.Count == count ? c.Ends : new List<string>();
+            try
+            {
+                string body;
+                if (CodexGet("rate-limit-reset-credits", access, accountId, idToken, out body) == 200)
+                    ends = ParseResetEnds(Ser().Deserialize<Dict>(body));
+            }
+            catch { }
+            lock (CodexResets) CodexResets[path] = new ResetCache { At = DateTime.UtcNow, Count = count, Ends = ends };
+            return ends;
+        }
+
+        static List<string> ParseResetEnds(Dict j)
+        {
+            var ends = new List<string>();
+            var arr = Get(j, "credits") as ArrayList;
+            if (arr != null)
+                foreach (object it in arr)
+                {
+                    var c = it as Dict;
+                    if (c == null) continue;
+                    string status = Get(c, "status") as string;
+                    if (status != null && status != "available") continue;
+                    object raw = Get(c, "expires_at");
+                    string text = raw as string;
+                    DateTimeOffset t;
+                    if (text != null) { if (DateTimeOffset.TryParse(text, Inv, DateTimeStyles.AssumeUniversal, out t)) ends.Add(Iso(t.UtcDateTime)); }
+                    else if (raw != null && ToDouble(raw) > 0) ends.Add(Iso(Epoch.AddSeconds(ToDouble(raw))));
+                }
+            ends.Sort(StringComparer.Ordinal);
+            return ends;
+        }
+
+        static int CodexGet(string what, string access, string accountId, string idToken, out string body)
+        {
             if (string.IsNullOrEmpty(accountId))
                 accountId = Get(Get(JwtPayload(idToken), "https://api.openai.com/auth") as Dict, "chatgpt_account_id") as string;
             var hdr = new Dictionary<string, string>();
             if (!string.IsNullOrEmpty(accountId)) hdr["ChatGPT-Account-Id"] = accountId;
-            return Http("GET", "https://chatgpt.com/backend-api/wham/usage", access, hdr, null, out body);
+            return Http("GET", "https://chatgpt.com/backend-api/wham/" + what, access, hdr, null, out body);
         }
 
         static Official ParseCodex(Dict j)
@@ -872,6 +923,9 @@ namespace ClaudeUsageWidget
                         if (w == null) continue;
                         o.Windows.Add(new LimitWin { Label = Get(w, "label") as string, Pct = ToDouble(Get(w, "percentUsed")), ResetsAt = Get(w, "resetsAt") as string });
                     }
+                o.Resets = (int)ToDouble(Get(j, "resets"));
+                var ends = Get(j, "resetEnds") as ArrayList;
+                if (ends != null) o.ResetEnds = ends.OfType<string>().ToList();
                 if (a.IsCodex == false && a.Id == "claude-default" && path == LegacyOfficialFile) o.Plan = null;
                 return o;
             }
@@ -885,7 +939,8 @@ namespace ClaudeUsageWidget
                 var o = a.Data;
                 Directory.CreateDirectory(Paths.DataDir);
                 var wins = o.Windows.Select(w => (object)new Dict { { "label", w.Label }, { "percentUsed", w.Pct }, { "resetsAt", w.ResetsAt } }).ToList();
-                var d = new Dict { { "plan", o.Plan }, { "email", o.Email }, { "fetchedAt", o.FetchedAt }, { "windows", wins } };
+                var d = new Dict { { "plan", o.Plan }, { "email", o.Email }, { "fetchedAt", o.FetchedAt }, { "windows", wins },
+                    { "resets", o.Resets }, { "resetEnds", o.ResetEnds } };
                 File.WriteAllText(OfficialPath(a), js.Serialize(d), new UTF8Encoding(false));
             }
             catch { }
@@ -1650,6 +1705,33 @@ Write-Host ''
             return w.Pct;
         }
 
+        const string CodexUsagePage = "https://chatgpt.com/codex/settings/usage";
+
+        // "↻ 2 lượt reset · hết hạn 17/01 14:59, …" ('' when there is none); resets past their expiry drop out.
+        static string ResetText(Official d, DateTime now, out bool soon)
+        {
+            soon = false;
+            if (d == null || d.Resets <= 0) return "";
+            var ends = new List<DateTime>();
+            int gone = 0;
+            foreach (var s in d.ResetEnds)
+            {
+                DateTime t;
+                if (!TryParseIso(s, out t)) continue;
+                if (t <= now) gone++; else ends.Add(t);
+            }
+            int count = d.Resets - gone;
+            if (count <= 0) return "";
+            string text = "↻ " + count + " lượt reset";
+            if (ends.Count > 0)
+            {
+                soon = (ends[0] - now).TotalDays < 3;
+                text += " · hết hạn " + string.Join(", ", ends.Take(3).Select(t => t.ToString("dd/MM HH:mm", Inv)).ToArray());
+                if (ends.Count > 3) text += ", …";
+            }
+            return text;
+        }
+
         UIElement AccountSection(Account a, DateTime now)
         {
             var sp = new StackPanel();
@@ -1697,7 +1779,21 @@ Write-Host ''
                     sp.Children.Add(LimitRow(w.Label, pct, rt));
                 }
 
-            var st = new TextBlock { FontSize = 10, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, a.Data != null && a.Data.Windows.Count > 0 ? -4 : 0, 0, 0) };
+            bool soon;
+            string resets = ResetText(a.Data, now, out soon);
+            if (resets.Length > 0)
+            {
+                var rs = new TextBlock
+                {
+                    Text = resets, FontSize = 11, TextWrapping = TextWrapping.Wrap, Cursor = Cursors.Hand,
+                    Foreground = B(soon ? "#FFF2B84B" : "#FF6FD3B4"), Margin = new Thickness(0, -4, 0, 8),
+                    ToolTip = "Mở trang Usage của ChatGPT (widget không tự dùng lượt nào)", Background = Brushes.Transparent
+                };
+                rs.MouseLeftButtonDown += (s, e) => { e.Handled = true; try { System.Diagnostics.Process.Start(CodexUsagePage); } catch { } };
+                sp.Children.Add(rs);
+            }
+
+            var st = new TextBlock { FontSize = 10, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, a.Data != null && a.Data.Windows.Count > 0 && resets.Length == 0 ? -4 : 0, 0, 0) };
             DateTime f;
             if (a.Fetching) { st.Text = "Đang tải limit…"; st.Foreground = B("#66FFFFFF"); }
             else if (a.NeedLogin && a.LoginLaunched) { st.Text = "Đang chờ bạn đăng nhập trong cửa sổ PowerShell… widget sẽ tự cập nhật."; st.Foreground = B("#FFF2B84B"); }
@@ -1936,6 +2032,9 @@ Write-Host ''
                             string rt;
                             tip.Append("\n" + w.Label + ": " + EffectivePct(w, now, out rt).ToString("0", Inv) + "%");
                         }
+                        bool soon;
+                        string resets = ResetText(a.Data, now, out soon);
+                        if (resets.Length > 0) tip.Append("\n" + resets);
                     }
                     else tip.Append("\nChưa có số liệu");
                     rings.Children.Add(Ring(max, has, ShortName(a), a.IsCodex ? "#FF6FD3B4" : "#FFEBA58E", tip.ToString()));

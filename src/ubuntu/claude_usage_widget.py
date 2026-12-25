@@ -325,6 +325,28 @@ function loadAccounts() {
     return [accounts, status._local || null];
 }
 
+// unused ChatGPT limit resets with their expiry: [text ('' = none), expires within 3 days]
+function resetInfo(data) {
+    let count = (data && data.resets) || 0;
+    if (count <= 0) return ['', false];
+    const now = Date.now();
+    const all = (data.resetEnds || []).map(s => Date.parse(s)).filter(t => !isNaN(t));
+    const ends = all.filter(t => t > now);
+    count -= all.length - ends.length;
+    if (count <= 0) return ['', false];
+    const two = n => String(n).padStart(2, '0');
+    const when = t => {
+        const d = new Date(t);
+        return `${two(d.getDate())}/${two(d.getMonth() + 1)} ${two(d.getHours())}:${two(d.getMinutes())}`;
+    };
+    let text = `↻ ${count} lượt reset`, soon = false;
+    if (ends.length) {
+        soon = ends[0] - now < 3 * 86400000;
+        text += ` · hết hạn ${ends.slice(0, 3).map(when).join(', ')}${ends.length > 3 ? ', …' : ''}`;
+    }
+    return [text, soon];
+}
+
 // limit chosen in the widget's settings for Claude accounts ('' = Weekly · all models, 'max' = highest)
 let ringLimit = '';
 
@@ -607,6 +629,18 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         box.add_child(head);
 
         for (const w of (a.data && a.data.windows) || []) box.add_child(this._bar(w, CW));
+
+        const [resets, soon] = resetInfo(a.data);
+        if (resets) {
+            const line = this._text(resets, 11, soon ? YELLOW : '#6FD3B4', {wrap: true, width: CW});
+            line.reactive = true;
+            line.connect('button-release-event', () => {
+                Gio.AppInfo.launch_default_for_uri('https://chatgpt.com/codex/settings/usage', null);
+                this.menu.close();
+                return Clutter.EVENT_STOP;
+            });
+            box.add_child(line);
+        }
 
         const [note, color] = this._status(a);
         box.add_child(this._text(note, 10, color, {wrap: !!a.st.error, width: CW}));
@@ -1176,6 +1210,7 @@ C_TITLE, C_DIM, C_FAINT = rgba("#A6FFFFFF"), rgba("#80FFFFFF"), rgba("#66FFFFFF"
 C_WHITE, C_TEXT, C_TRACK = rgba("#FFFFFFFF"), rgba("#CCFFFFFF"), rgba("#33FFFFFF")
 C_SEP, C_HOVER, C_HOVER_X = rgba("#20FFFFFF"), rgba("#30FFFFFF"), rgba("#40E5484D")
 C_BLUE, C_YELLOW, C_RED = rgba("#FF4A8FE7"), rgba("#FFF2B84B"), rgba("#FFE5484D")
+C_RESET = rgba("#FF6FD3B4")
 
 
 def pct_color(p):
@@ -1548,11 +1583,75 @@ def refresh_codex(path, used_access):
         return True, None, False
 
 
-def codex_usage(access, account_id, id_token):
+CODEX_USAGE_PAGE = "https://chatgpt.com/codex/settings/usage"
+
+
+def codex_usage(access, account_id, id_token, what="usage"):
     if not account_id:
         account_id = (jwt_payload(id_token or "").get("https://api.openai.com/auth") or {}).get("chatgpt_account_id")
     hdr = {"ChatGPT-Account-Id": account_id} if account_id else {}
-    return http("GET", "https://chatgpt.com/backend-api/wham/usage", access, hdr)
+    return http("GET", f"https://chatgpt.com/backend-api/wham/{what}", access, hdr)
+
+
+_codex_resets = {}   # login file -> (asked at, count, expiry list)
+
+
+def parse_reset_ends(j):
+    ends = []
+    for c in (j.get("credits") or []) if isinstance(j, dict) else []:
+        if not isinstance(c, dict) or c.get("status", "available") not in (None, "available"):
+            continue
+        raw = c.get("expires_at")
+        if isinstance(raw, (int, float)) and raw > 0:
+            ends.append(iso_utc(raw))
+        elif isinstance(raw, str):
+            t = parse_iso(raw)
+            if t:
+                ends.append(iso_utc(t.timestamp()))
+    return sorted(ends)
+
+
+def codex_reset_ends(path, count, access, account_id, id_token):
+    """Expiry of each unused limit reset (read only, never spends one). Asked at most every 30 minutes
+    while the count stays the same; if ChatGPT refuses, the last answer is kept, else only the count shows."""
+    at, old_count, old = _codex_resets.get(str(path), (0, None, []))
+    if old_count == count and time.time() - at < 1800:
+        return old
+    ends = old if old_count == count else []
+    try:
+        code, text = codex_usage(access, account_id, id_token, "rate-limit-reset-credits")
+        if code == 200:
+            ends = parse_reset_ends(json.loads(text))
+    except Exception:
+        pass
+    _codex_resets[str(path)] = (time.time(), count, ends)
+    return ends
+
+
+def reset_info(data, now):
+    """("↻ 2 lượt reset · hết hạn 17/01 14:59, …", expires soon). Text is "" when there is none."""
+    count = int((data or {}).get("resets") or 0)
+    if count <= 0:
+        return "", False
+    ends, gone = [], 0
+    for s in data.get("resetEnds") or []:
+        t = parse_iso(s)
+        if not t:
+            continue
+        if t <= now:
+            gone += 1
+        else:
+            ends.append(t.astimezone())
+    count -= gone
+    if count <= 0:
+        return "", False
+    text, soon = f"↻ {count} lượt reset", False
+    if ends:
+        soon = (ends[0] - now).total_seconds() < 3 * 86400
+        text += " · hết hạn " + ", ".join(t.strftime("%d/%m %H:%M") for t in ends[:3])
+        if len(ends) > 3:
+            text += ", …"
+    return text, soon
 
 
 def _codex_win(out, w, name):
@@ -1620,6 +1719,10 @@ def fetch_codex(path):
         return None, "tài khoản không có limit Codex (gói Free?)", False
     data["email"] = jwt_payload(id_token or "").get("email") or \
         (jwt_payload(access).get("https://api.openai.com/profile") or {}).get("email")
+    credits = json.loads(text).get("rate_limit_reset_credits") or {}
+    data["resets"] = int(credits.get("available_count") or 0)
+    data["resetEnds"] = codex_reset_ends(path, data["resets"], access, account_id, id_token) \
+        if data["resets"] > 0 else []
     return data, None, False
 
 
@@ -3155,6 +3258,8 @@ class Widget(Gtk.Window):
             acc = next((a for a in self.accounts if a.id == name[6:]), None)
             if acc:
                 self.start_login(acc)
+        elif name and name.startswith("resets:"):
+            open_url(CODEX_USAGE_PAGE)
         elif name and name.startswith("term:"):
             acc = next((a for a in self.accounts if a.id == name[5:]), None)
             if acc and not open_session_terminal(acc):
@@ -3550,6 +3655,15 @@ class Widget(Gtk.Window):
             y += 17 + 5 + 4 + 12
         if wins:
             y -= 4
+        resets, soon = reset_info(a.data, now)
+        if resets:
+            name = "resets:" + a.id
+            color = C_YELLOW if soon else C_RESET
+            _, rh = self.text(cr, resets, pad, y, 11, color, maxw=W - 2 * pad)
+            self.hits[name] = (pad, y, W - 2 * pad, max(rh, 14))
+            self.tips.append(((pad, y, W - 2 * pad, max(rh, 14)),
+                              "Mở trang Usage của ChatGPT (widget không tự dùng lượt nào)"))
+            y += max(rh, 14) + 8
 
         st, scol = self.account_status(a, now)
         _, sh = self.text(cr, st, pad, y, 10, scol, maxw=W - 2 * pad)
@@ -3633,6 +3747,9 @@ class Widget(Gtk.Window):
                 tip += f"\n{win.get('label', '')}: {p:.0f}%"
             if not wins:
                 tip += "\nChưa có số liệu"
+            resets = reset_info(a.data, now)[0]
+            if resets:
+                tip += "\n" + resets
             rings.append((value, bool(wins), self.short_name(a), "#FF6FD3B4" if a.is_codex else "#FFEBA58E", tip))
         widths = [26 + 5 + self.measure(cr, r[2], 11)[0] + 8 for r in rings]
         W = 14 + tw + 10 + sum(widths) + 4 + 26 + 24 + 20 + 6
